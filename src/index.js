@@ -68,8 +68,10 @@ function routeOf(value) {
  */
 function routeForAgent(ctx, agent) {
   try {
-    const pending = ctx.sessionProjections?.stateOf?.(agent?.session, "modelSelection")?.pending;
-    const picked = routeOf(pending);
+    // DSH 0.3.x：注册表级 stateOf 读取已随 Session 状态迁入 ctx.sessionData 而移除；
+    // 改读热读门面 getProjections 的视图值，next = pending ?? lastUsed。
+    const view = ctx.sessionProjections?.getProjections?.(agent?.session, ["modelSelection"])?.values?.modelSelection;
+    const picked = routeOf(view?.next);
     if (picked.model) return picked;
   } catch {
     // 投影未注册时退回请求头。
@@ -100,7 +102,13 @@ function matchPresets(config, ids) {
  */
 function agentPresetOf(ctx, session) {
   if (session === undefined || session === null) return null;
-  const current = ctx.sessionProjections.stateOf(session, "agentPreset");
+  let current = null;
+  try {
+    // DSH 0.3.x：agentPreset 投影视图值即 string | null；注册表不再提供 stateOf。
+    current = ctx.sessionProjections?.getProjections?.(session, ["agentPreset"])?.values?.agentPreset ?? null;
+  } catch {
+    current = null;
+  }
   if (typeof current === "string" && current.length > 0) return current;
   const header = session.header?.agentPreset;
   return typeof header === "string" && header.length > 0 ? header : null;
@@ -277,15 +285,6 @@ function writeJson(res, status, payload) {
 }
 
 /**
- * 只接受通过 Connection 信任校验的请求：`admit` 统一做 Host/Origin 检查与
- * 浏览器鉴权，避免裸路由被跨站或未授权的请求投递上下文。
- */
-function admitRequest(connection, req) {
-  const admission = connection.admit({ headers: req.headers });
-  return admission.rejection ? { rejection: admission.rejection } : {};
-}
-
-/**
  * 判定「agent-loop 组装的原始请求」。
  *
  * 不能用 dsh-llm 的 `isAgentLoopRequest`：它查的是模块私有 WeakSet，而 link
@@ -333,14 +332,15 @@ export function apply(ctx, rawConfig = {}) {
   ctx.on("agent/disposed", ({ agent }) => sessions.drop(sessionKey(agent)));
 
   // 现场 dialog 的投递通道：走宿主命令生命周期，让注入在会话里留下一条可折叠记录。
-  ctx.inject(["webServer", "connection"], child => {
+  // DSH 0.3.x：WebServer 路由默认 auth: "required"，准入在进入 handler 前由宿主完成，
+  // handler 内不再重复调用 connection.admit。
+  ctx.inject(["webServer"], child => {
     child.effect(() => child.webServer.register({
       kind: "exact",
       path: "/dsh-inject/turns",
+      auth: "required",
       handler: (req, res) => {
         if (req.method !== "POST") return writeJson(res, 405, { ok: false, message: "method not allowed" });
-        const admission = admitRequest(child.connection, req);
-        if (admission.rejection) return writeJson(res, admission.rejection, { ok: false, message: "request rejected" });
         void readJsonBody(req).then(async body => {
           const id = typeof body?.sessionId === "string" ? body.sessionId.trim() : "";
           if (!id) return writeJson(res, 400, { ok: false, message: "sessionId is required" });
@@ -362,10 +362,9 @@ export function apply(ctx, rawConfig = {}) {
     child.effect(() => child.webServer.register({
       kind: "exact",
       path: "/dsh-inject/fetch-remote",
+      auth: "required",
       handler: (req, res) => {
         if (req.method !== "POST") return writeJson(res, 405, { ok: false, message: "method not allowed" });
-        const admission = admitRequest(child.connection, req);
-        if (admission.rejection) return writeJson(res, admission.rejection, { ok: false, message: "request rejected" });
         void readJsonBody(req).then(async body => {
           const url = typeof body?.url === "string" ? body.url.trim() : "";
           if (!url || (!url.startsWith("http://") && !url.startsWith("https://"))) {
